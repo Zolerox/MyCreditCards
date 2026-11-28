@@ -265,7 +265,7 @@ const CATS = [
 // บัตรที่ใช้อยู่จริง (วันตัดรอบ/ครบกำหนดให้ผู้ใช้ตั้งเอง)
 const CAT_BY_ID = Object.fromEntries(CATS.map((c) => [c.id, c]));
 const STORE_KEY = 'mycards.v1';
-const APP_VERSION = '2026.11.11-1'; // ต้องตรงกับ version.json
+const APP_VERSION = '2026.11.28-1'; // ต้องตรงกับ version.json
 const DAY = 86400000;
 const TH_MONTHS = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
 
@@ -287,13 +287,37 @@ function loadState() {
   return blankState();
 }
 let state = loadState();
+/* ---------- ติดตามการแก้ไขรายรายการ (สำหรับซิงก์ระหว่างเครื่อง) ---------- */
+const SYNC_COLS = ['cards', 'statements', 'installments', 'txns'];
+let recSnap = null; // id → JSON ล่าสุดที่บันทึก (ไม่รวมเวลาแก้ไข u)
+const recJson = (r) => { const { u, ...rest } = r; return JSON.stringify(rest); };
+function resetSnapshot() {
+  recSnap = {};
+  for (const col of SYNC_COLS) for (const r of state[col] || []) recSnap[col + ':' + r.id] = recJson(r);
+}
+function stampChanges() {
+  if (!recSnap) { resetSnapshot(); return false; }
+  const now = Date.now(), seen = {};
+  let changed = false;
+  state.deleted = state.deleted || {};
+  for (const col of SYNC_COLS) for (const r of state[col] || []) {
+    const k = col + ':' + r.id, j = recJson(r);
+    seen[k] = 1;
+    if (recSnap[k] !== j) { r.u = now; recSnap[k] = j; changed = true; }
+  }
+  for (const k of Object.keys(recSnap)) if (!seen[k]) { state.deleted[k] = now; delete recSnap[k]; changed = true; }
+  return changed;
+}
 function persist() {
+  if (stampChanges()) cloudDirty = true;
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
   catch (e) { toast('⚠️ บันทึกข้อมูลไม่สำเร็จ'); }
 }
+let cloudDirty = false;
 function save(opts = {}) {
   persist();
   if (!opts.noSync) scheduleSync();
+  if (cloudDirty) scheduleCloudPush();
   render();
 }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -377,7 +401,7 @@ async function bioVerify() {
 }
 async function bioUnlock() {
   try {
-    if (await bioVerify()) { markUnlocked(); render(); checkNotifications(); }
+    if (await bioVerify()) { markUnlocked(); render(); checkNotifications(); cloudSync(); }
     else toast('ยืนยันตัวตนไม่สำเร็จ');
   } catch (e) { if (e && e.name !== 'NotAllowedError') toast('สแกนนิ้วไม่ได้ — ใช้รหัสผ่านแทน'); }
 }
@@ -407,7 +431,7 @@ document.addEventListener('submit', async (e) => {
   if (e.target.id === 'unlockForm') {
     e.preventDefault();
     const pw = document.getElementById('unlockPw').value, L = state.settings.lock;
-    if (L && (await lockHash(pw, L.salt)) === L.hash) { markUnlocked(); render(); checkNotifications(); applySealedLogos(pw); }
+    if (L && (await lockHash(pw, L.salt)) === L.hash) { markUnlocked(); render(); checkNotifications(); applySealedLogos(pw); cloudSync(); }
     else { toast('รหัสผ่านไม่ถูกต้อง'); document.getElementById('unlockPw').select(); }
   }
   if (e.target.id === 'unsealForm') {
@@ -417,6 +441,7 @@ document.addEventListener('submit', async (e) => {
       const data = await unsealData(pw);
       const b = blankState();
       state = Object.assign(b, data, { settings: Object.assign(b.settings, data.settings || {}) });
+      resetSnapshot();
       await setLockPassword(pw);
       markUnlocked();
       save({ noSync: true });
@@ -1014,6 +1039,17 @@ function renderSettings() {
       ${s.lastSyncError ? '⚠ ' + esc(s.lastSyncError) : s.lastSync ? 'ซิงก์ล่าสุด ' + esc(new Date(s.lastSync).toLocaleString('th-TH')) : 'ยังไม่ได้เชื่อมต่อ'}</p>
   </div>
 
+  <h2>🔄 ซิงก์ระหว่างเครื่อง (มือถือ ↔ iPad)</h2>
+  <div class="card pad">
+    <p class="small muted" style="margin-top:0">ใช้ Apps Script ด้านบน (URL + SYNC_KEY เดียวกันทุกเครื่อง) เก็บข้อมูลแบบ<b>เข้ารหัส</b>ไว้ใน Google Drive ของคุณ — แก้ที่เครื่องไหน อีกเครื่องจะได้ข้อมูลล่าสุดเมื่อเปิดแอป</p>
+    ${cloudOn() ? `<p style="margin:0 0 8px"><span class="badge b-ok">เปิดอยู่</span> <span class="small muted">${s.cloud.at ? 'ซิงก์ล่าสุด ' + esc(new Date(s.cloud.at).toLocaleString('th-TH')) : 'ยังไม่ได้ซิงก์'}</span></p>
+      ${s.cloud.err ? `<p class="small" style="color:var(--danger);margin:0 0 8px">⚠ ${esc(s.cloud.err)}</p>` : ''}
+      <div class="btns"><button class="btn primary" data-act="cloud-now">ซิงก์ตอนนี้</button><button class="btn danger" data-act="cloud-off">ปิดซิงก์ในเครื่องนี้</button></div>`
+    : `<label class="f"><span>รหัสซิงก์ (ใช้รหัสเดียวกันทุกเครื่อง — ใช้เข้ารหัสข้อมูล)</span><input type="password" id="cloudPw" autocomplete="new-password" placeholder="รหัสซิงก์"></label>
+      <button class="btn primary" data-act="cloud-on" ${s.gasUrl && s.syncKey ? '' : 'disabled'}>เปิดซิงก์</button>
+      ${s.gasUrl && s.syncKey ? '' : '<p class="small muted" style="margin-bottom:0">ตั้งค่า Web App URL + SYNC_KEY ในหัวข้อด้านบนก่อน</p>'}`}
+  </div>
+
   <h2>🔒 ล็อกแอป</h2>
   <div class="card pad">
     <p class="small muted" style="margin-top:0">${s.lock && s.lock.enabled ? 'เปิดอยู่ — ต้องใส่รหัสผ่านทุกครั้งที่เปิดแอปใหม่' : 'ปิดอยู่'}</p>
@@ -1471,6 +1507,123 @@ async function syncNow(silent = true) {
   if (tab === 'settings') render();
 }
 
+/* ============================== ซิงก์ระหว่างเครื่อง (เข้ารหัส → Google Drive ผ่าน Apps Script) ============================== */
+const DEVICE_ID = (() => { try { let d = localStorage.getItem('mycards.device'); if (!d) { d = uid(); localStorage.setItem('mycards.device', d); } return d; } catch (e) { return uid(); } })();
+const cloudOn = () => !!(state.settings.cloud && state.settings.cloud.key && state.settings.gasUrl && state.settings.syncKey);
+async function cloudKey() {
+  return crypto.subtle.importKey('raw', b64d(state.settings.cloud.key), 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function deriveCloudKey(password, syncKey) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new TextEncoder().encode('mycards-cloud-v1:' + syncKey), iterations: 300000 }, base, 256);
+  return btoa(String.fromCharCode(...new Uint8Array(bits)));
+}
+function cloudPayload() {
+  const o = { v: 1, deleted: state.deleted || {}, remindDays: state.settings.remindDays };
+  for (const col of SYNC_COLS) o[col] = state[col];
+  return o;
+}
+async function sealCloud(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await cloudKey(), new TextEncoder().encode(JSON.stringify(obj)));
+  const b = (u) => btoa(Array.from(new Uint8Array(u), (c) => String.fromCharCode(c)).join(''));
+  return { iv: b(iv), ct: b(ct) };
+}
+async function openCloud(blob) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(blob.iv) }, await cloudKey(), b64d(blob.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+/** รวมข้อมูลรายรายการ: เลือกฉบับที่แก้ล่าสุด (u) และให้การลบชนะถ้าลบหลังแก้ */
+function mergeCloud(remote) {
+  const del = Object.assign({}, remote.deleted || {});
+  for (const [k, v] of Object.entries(state.deleted || {})) del[k] = Math.max(del[k] || 0, v);
+  const out = { deleted: del };
+  for (const col of SYNC_COLS) {
+    const m = new Map();
+    for (const r of remote[col] || []) m.set(r.id, r);
+    for (const r of state[col] || []) { const x = m.get(r.id); if (!x || (r.u || 0) >= (x.u || 0)) m.set(r.id, r); }
+    out[col] = [...m.values()].filter((r) => !(del[col + ':' + r.id] >= (r.u || 0)));
+  }
+  return out;
+}
+/** รูปแบบมาตรฐานสำหรับเทียบว่าข้อมูลสองฝั่งเหมือนกันไหม (ไม่ขึ้นกับลำดับ) */
+function canonCloud(o) {
+  const cols = SYNC_COLS.map((col) => (o[col] || []).map((r) => JSON.stringify(r, Object.keys(r).sort())).sort());
+  const del = Object.entries(o.deleted || {}).sort();
+  return JSON.stringify([cols, del, o.remindDays || []]);
+}
+function applyMerged(m, remindDays) {
+  for (const col of SYNC_COLS) state[col] = m[col];
+  state.deleted = m.deleted;
+  if (Array.isArray(remindDays) && remindDays.length) state.settings.remindDays = remindDays;
+  resetSnapshot(); // ข้อมูลจากคลาวด์ไม่นับเป็นการแก้ไขใหม่ของเครื่องนี้
+}
+let cloudBusy = false, cloudPushTimer = null;
+function scheduleCloudPush() {
+  if (!cloudOn()) return;
+  clearTimeout(cloudPushTimer);
+  cloudPushTimer = setTimeout(() => cloudSync(true), 2500);
+}
+/** ดึง → รวม → ส่งขึ้น (ถ้ามีการเปลี่ยนแปลง) */
+async function cloudSync(silent = true, mode = 'merge') {
+  if (!cloudOn() || cloudBusy || isLocked()) return;
+  cloudBusy = true;
+  const c = state.settings.cloud;
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await gasCall('pull');
+      let remote = null;
+      if (r.blob) {
+        try { remote = await openCloud(r.blob); }
+        catch (e) { throw new Error('ถอดรหัสข้อมูลซิงก์ไม่ได้ — รหัสซิงก์ไม่ตรงกับเครื่องอื่น'); }
+      }
+      const before = JSON.stringify(cloudPayload());
+      if (remote && mode === 'replace') { applyMerged({ deleted: remote.deleted || {}, cards: remote.cards || [], statements: remote.statements || [], installments: remote.installments || [], txns: remote.txns || [] }, remote.remindDays); mode = 'merge'; }
+      else if (remote) applyMerged(mergeCloud(remote), remote.remindDays);
+      const localChanged = JSON.stringify(cloudPayload()) !== before;
+      const needPush = !remote || canonCloud(cloudPayload()) !== canonCloud(remote);
+      if (needPush) {
+        const w = await gasCall('push', { blob: await sealCloud(cloudPayload()), baseRev: r.rev || 0, device: DEVICE_ID });
+        if (w.conflict) continue; // อีกเครื่องเพิ่งส่งขึ้นมา — ดึงใหม่แล้วรวมอีกรอบ
+        c.rev = w.rev;
+      } else c.rev = r.rev || 0;
+      cloudDirty = false;
+      c.at = new Date().toISOString(); c.err = '';
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+      if (localChanged) { render(); if (!silent) toast('☁️ ได้ข้อมูลล่าสุดจากเครื่องอื่นแล้ว'); }
+      else if (!silent) toast('☁️ ซิงก์แล้ว');
+      break;
+    }
+  } catch (e) {
+    c.err = e.message || String(e);
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (x) { /* ignore */ }
+    if (!silent) toast('⚠ ' + c.err);
+  } finally {
+    cloudBusy = false;
+    if (tab === 'settings') render();
+  }
+}
+async function cloudEnable(password) {
+  const { gasUrl, syncKey } = state.settings;
+  if (!gasUrl || !syncKey) return toast('ใส่ Web App URL และ SYNC_KEY ก่อน');
+  if (!password || password.length < 4) return toast('รหัสซิงก์อย่างน้อย 4 ตัว');
+  toast('กำลังเชื่อมต่อ…');
+  state.settings.cloud = { key: await deriveCloudKey(password, syncKey), rev: 0, at: '', err: '' };
+  persist();
+  let r;
+  try { r = await gasCall('pull'); }
+  catch (e) { state.settings.cloud.err = e.message; persist(); render(); return toast('⚠ ' + e.message); }
+  if (r.blob) {
+    try { await openCloud(r.blob); }
+    catch (e) { delete state.settings.cloud; persist(); render(); return toast('รหัสซิงก์ไม่ตรงกับที่ตั้งไว้ในเครื่องแรก'); }
+    // มีข้อมูลบนคลาวด์แล้ว (เช่น จากมือถือ) — เครื่องใหม่ใช้ข้อมูลนั้นแทนข้อมูลในเครื่อง
+    const replace = !state.cards.length || confirm('มีข้อมูลบนคลาวด์แล้ว (จากอีกเครื่อง)\n\nตกลง = ใช้ข้อมูลบนคลาวด์แทนข้อมูลในเครื่องนี้ (แนะนำสำหรับเครื่องที่เพิ่งเพิ่ม)\nยกเลิก = รวมข้อมูลทั้งสองฝั่ง');
+    await cloudSync(false, replace ? 'replace' : 'merge');
+  } else {
+    await cloudSync(false); // เครื่องแรก — ส่งข้อมูลขึ้นคลาวด์
+  }
+}
+
 /* ============================== ข้อมูลตัวอย่าง ============================== */
 function loadDemo() {
   const t = today(), c = (issuer, name, last4, limit, sd, dd) => ({ id: uid(), issuer, name, last4, limit, statementDay: sd, dueDay: dd, color: '', note: '' });
@@ -1505,7 +1658,9 @@ function loadDemo() {
   mk(cards[2], 'iPhone 17 Pro', 4383, 10, 4); mk(cards[5], 'แอร์ Daikin 18000 BTU', 1650, 10, 9);
   mk(cards[0], 'ประกันรถยนต์ชั้น 1', 2150, 6, 2); mk(cards[6], 'โซฟา', 1790, 10, 10);
   mk(cards[4], 'หูฟัง', 690, 3, 1, 0); mk(cards[3], 'ตู้เย็น', 1290, 10, 3);
-  state = Object.assign(blankState(), { cards, statements, installments, txns, settings: state.settings });
+  state = Object.assign(blankState(), { cards, statements, installments, txns, settings: Object.assign(state.settings, { cloud: undefined }) });
+  delete state.settings.cloud; // ข้อมูลตัวอย่างไม่ซิงก์
+  resetSnapshot();
   save({ noSync: true });
   toast('โหลดข้อมูลตัวอย่างแล้ว');
 }
@@ -1545,7 +1700,10 @@ document.addEventListener('change', (e) => {
         if (!s || !Array.isArray(s.cards)) throw new Error();
         if (!confirm(`กู้คืนข้อมูล ${s.cards.length} บัตร? ข้อมูลปัจจุบันในเครื่องจะถูกแทนที่`)) return;
         const b = blankState();
-        state = Object.assign(b, s, { settings: Object.assign(b.settings, s.settings || {}) });
+        const keep = { gasUrl: state.settings.gasUrl, syncKey: state.settings.syncKey, cloud: state.settings.cloud, lock: state.settings.lock };
+        state = Object.assign(b, s, { settings: Object.assign(b.settings, s.settings || {}, keep) });
+        resetSnapshot();
+        if (state.settings.cloud) { cloudDirty = true; }
         save(); toast('กู้คืนข้อมูลแล้ว');
       } catch (err) { toast('ไฟล์ไม่ถูกต้อง'); }
     });
@@ -1560,6 +1718,11 @@ document.addEventListener('click', async (e) => {
       if (state.cards.length && !confirm('แทนที่ข้อมูลปัจจุบันด้วยข้อมูลตัวอย่าง?')) return;
       loadDemo(); break;
     case 'card-add': cardForm(); break;
+    case 'cloud-on': await cloudEnable(document.getElementById('cloudPw').value); render(); break;
+    case 'cloud-now': toast('กำลังซิงก์…'); cloudSync(false); break;
+    case 'cloud-off':
+      if (!confirm('ปิดซิงก์ในเครื่องนี้? (ข้อมูลในเครื่องและบนคลาวด์ยังอยู่)')) return;
+      delete state.settings.cloud; persist(); render(); toast('ปิดซิงก์แล้ว'); break;
     case 'check-update': toast('กำลังตรวจหาอัปเดต…'); checkForUpdate(true); break;
     case 'logo-clear': sheet.querySelector('[name=logo]').value = ''; document.getElementById('logoPrev').hidden = true; break;
     case 'lock-set': {
@@ -1656,7 +1819,7 @@ document.addEventListener('click', async (e) => {
     case 'backup': download(`mycards-backup-${iso(today())}.json`, JSON.stringify(state, null, 1), 'application/json'); break;
     case 'wipe':
       if (!confirm('ลบข้อมูลทั้งหมดในเครื่องนี้? (ควรสำรองข้อมูลก่อน)')) return;
-      state = blankState(); save({ noSync: true }); toast('ลบข้อมูลแล้ว'); break;
+      state = blankState(); resetSnapshot(); save({ noSync: true }); toast('ลบข้อมูลแล้ว (ไม่กระทบข้อมูลบนคลาวด์)'); break;
   }
 });
 
@@ -1693,7 +1856,10 @@ if (/[?&]v=/.test(location.search)) { // เพิ่งอัปเดตเส
   setTimeout(() => toast('✓ อัปเดตเป็นเวอร์ชัน ' + APP_VERSION + ' แล้ว'), 300);
 }
 
+resetSnapshot();
 render();
+setTimeout(() => cloudSync(), 800);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') cloudSync(); });
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   // อัปเดตอัตโนมัติ: เช็กเวอร์ชันใหม่ทุกครั้งที่เปิด/กลับมาที่แอป แล้วโหลดหน้าใหม่ให้เมื่อมีเวอร์ชันใหม่
   const hadController = !!navigator.serviceWorker.controller;

@@ -1,6 +1,8 @@
 /**
- * บัตรของฉัน — Google Apps Script สำหรับแจ้งเตือนกำหนดชำระทางอีเมล / LINE ทุกเช้า
- * (ใช้คู่กับแอป index.html — แอปจะส่งสรุปวันครบกำหนดมาเก็บไว้ที่นี่)
+ * บัตรของฉัน — Google Apps Script
+ *  - แจ้งเตือนกำหนดชำระทางอีเมล / LINE ทุกเช้า (แอปส่งสรุปวันครบกำหนดมาเก็บไว้ที่นี่)
+ *  - ซิงก์ข้อมูลระหว่างเครื่อง: เก็บข้อมูลที่ "เข้ารหัสจากในแอปแล้ว" เป็นไฟล์ใน Google Drive
+ *    (สคริปต์นี้อ่านข้อมูลไม่ได้ เพราะไม่มีรหัสซิงก์)
  *
  * ติดตั้ง:
  *  1) script.google.com > New project > วางโค้ดนี้ > บันทึก
@@ -29,7 +31,22 @@ function setup() {
     if (t.getHandlerFunction() === 'dailyReminder') ScriptApp.deleteTrigger(t);
   });
   ScriptApp.newTrigger('dailyReminder').timeBased().everyDays(1).atHour(8).inTimezone(TZ).create();
+  syncFile_(); // สร้างไฟล์ซิงก์ใน Drive (และขอสิทธิ์ Drive ตั้งแต่ตอน setup)
   Logger.log('SYNC_KEY = ' + key + '  (นำไปกรอกในแอป เมนู ตั้งค่า)');
+}
+
+/** ไฟล์เก็บข้อมูลซิงก์ (เข้ารหัสแล้ว) ใน Google Drive ของเจ้าของสคริปต์ */
+function syncFile_() {
+  var id = PROPS.getProperty('SYNC_FILE_ID'), f = null;
+  if (id) { try { f = DriveApp.getFileById(id); if (f.isTrashed()) f = null; } catch (e) { f = null; } }
+  if (!f) {
+    f = DriveApp.createFile('MyCreditCards-sync.json', '{}', 'application/json');
+    PROPS.setProperty('SYNC_FILE_ID', f.getId());
+  }
+  return f;
+}
+function readSync_() {
+  try { return JSON.parse(syncFile_().getBlob().getDataAsString() || '{}'); } catch (e) { return {}; }
 }
 
 function doGet() {
@@ -42,6 +59,21 @@ function doPost(e) {
     var key = PROPS.getProperty('SYNC_KEY');
     if (!key || body.key !== key) return json_({ ok: false, error: 'SYNC_KEY ไม่ถูกต้อง' });
     if (body.data) PROPS.setProperty('DATA', JSON.stringify(body.data));
+    if (body.action === 'pull') {
+      var cur = readSync_();
+      return json_({ ok: true, rev: cur.rev || 0, at: cur.at || null, blob: cur.blob || null });
+    }
+    if (body.action === 'push') {
+      var lock = LockService.getScriptLock();
+      lock.waitLock(20000);
+      try {
+        var st = readSync_(), rev = st.rev || 0;
+        if (Number(body.baseRev || 0) !== rev) return json_({ ok: true, conflict: true, rev: rev });
+        var next = { rev: rev + 1, at: new Date().toISOString(), device: String(body.device || ''), blob: body.blob };
+        syncFile_().setContent(JSON.stringify(next));
+        return json_({ ok: true, rev: next.rev });
+      } finally { lock.releaseLock(); }
+    }
     if (body.action === 'test') {
       var msg = buildMessage_(true);
       send_('🔔 ทดสอบ: บัตรของฉัน', msg || 'เชื่อมต่อสำเร็จ — ตอนนี้ยังไม่มีบิลที่ต้องเตือน');
