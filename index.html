@@ -265,7 +265,7 @@ const CATS = [
 // บัตรที่ใช้อยู่จริง (วันตัดรอบ/ครบกำหนดให้ผู้ใช้ตั้งเอง)
 const CAT_BY_ID = Object.fromEntries(CATS.map((c) => [c.id, c]));
 const STORE_KEY = 'mycards.v1';
-const APP_VERSION = '2026.11.28-1'; // ต้องตรงกับ version.json
+const APP_VERSION = '2026.11.28-2'; // ต้องตรงกับ version.json
 const DAY = 86400000;
 const TH_MONTHS = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
 
@@ -1042,7 +1042,7 @@ function renderSettings() {
   <h2>🔄 ซิงก์ระหว่างเครื่อง (มือถือ ↔ iPad)</h2>
   <div class="card pad">
     <p class="small muted" style="margin-top:0">ใช้ Apps Script ด้านบน (URL + SYNC_KEY เดียวกันทุกเครื่อง) เก็บข้อมูลแบบ<b>เข้ารหัส</b>ไว้ใน Google Drive ของคุณ — แก้ที่เครื่องไหน อีกเครื่องจะได้ข้อมูลล่าสุดเมื่อเปิดแอป</p>
-    ${cloudOn() ? `<p style="margin:0 0 8px"><span class="badge b-ok">เปิดอยู่</span> <span class="small muted">${s.cloud.at ? 'ซิงก์ล่าสุด ' + esc(new Date(s.cloud.at).toLocaleString('th-TH')) : 'ยังไม่ได้ซิงก์'}</span></p>
+    ${cloudOn() ? `<p style="margin:0 0 8px"><span class="badge b-ok">เปิดอยู่</span> <span class="small muted">${s.cloud.at ? 'ซิงก์ล่าสุด ' + esc(new Date(s.cloud.at).toLocaleString('th-TH')) : 'ยังไม่ได้ซิงก์'} · ฉบับที่ ${s.cloud.rev || 0} · เครื่องนี้มี ${state.cards.length} บัตร ${state.txns.length} รายการ</span></p>
       ${s.cloud.err ? `<p class="small" style="color:var(--danger);margin:0 0 8px">⚠ ${esc(s.cloud.err)}</p>` : ''}
       <div class="btns"><button class="btn primary" data-act="cloud-now">ซิงก์ตอนนี้</button><button class="btn danger" data-act="cloud-off">ปิดซิงก์ในเครื่องนี้</button></div>`
     : `<label class="f"><span>รหัสซิงก์ (ใช้รหัสเดียวกันทุกเครื่อง — ใช้เข้ารหัสข้อมูล)</span><input type="password" id="cloudPw" autocomplete="new-password" placeholder="รหัสซิงก์"></label>
@@ -1565,13 +1565,18 @@ function scheduleCloudPush() {
   cloudPushTimer = setTimeout(() => cloudSync(true), 2500);
 }
 /** ดึง → รวม → ส่งขึ้น (ถ้ามีการเปลี่ยนแปลง) */
+async function cloudPull() {
+  const r = await gasCall('pull');
+  if (typeof r.rev !== 'number') throw new Error('Apps Script ยังเป็นเวอร์ชันเก่า (ไม่มีระบบซิงก์) — วาง Code.gs ใหม่ แล้ว Deploy > Manage deployments > ✎ > New version');
+  return r;
+}
 async function cloudSync(silent = true, mode = 'merge') {
   if (!cloudOn() || cloudBusy || isLocked()) return;
   cloudBusy = true;
   const c = state.settings.cloud;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const r = await gasCall('pull');
+      const r = await cloudPull();
       let remote = null;
       if (r.blob) {
         try { remote = await openCloud(r.blob); }
@@ -1581,10 +1586,12 @@ async function cloudSync(silent = true, mode = 'merge') {
       if (remote && mode === 'replace') { applyMerged({ deleted: remote.deleted || {}, cards: remote.cards || [], statements: remote.statements || [], installments: remote.installments || [], txns: remote.txns || [] }, remote.remindDays); mode = 'merge'; }
       else if (remote) applyMerged(mergeCloud(remote), remote.remindDays);
       const localChanged = JSON.stringify(cloudPayload()) !== before;
+      if (!remote && !state.cards.length) { c.err = 'บนคลาวด์ยังไม่มีข้อมูล — เปิดซิงก์ที่มือถือ (เครื่องที่มีข้อมูล) ก่อน'; break; }
       const needPush = !remote || canonCloud(cloudPayload()) !== canonCloud(remote);
       if (needPush) {
         const w = await gasCall('push', { blob: await sealCloud(cloudPayload()), baseRev: r.rev || 0, device: DEVICE_ID });
         if (w.conflict) continue; // อีกเครื่องเพิ่งส่งขึ้นมา — ดึงใหม่แล้วรวมอีกรอบ
+        if (typeof w.rev !== 'number') throw new Error('Apps Script ไม่รับข้อมูลซิงก์ — Deploy เวอร์ชันใหม่ของ Code.gs');
         c.rev = w.rev;
       } else c.rev = r.rev || 0;
       cloudDirty = false;
@@ -1611,7 +1618,7 @@ async function cloudEnable(password) {
   state.settings.cloud = { key: await deriveCloudKey(password, syncKey), rev: 0, at: '', err: '' };
   persist();
   let r;
-  try { r = await gasCall('pull'); }
+  try { r = await cloudPull(); }
   catch (e) { state.settings.cloud.err = e.message; persist(); render(); return toast('⚠ ' + e.message); }
   if (r.blob) {
     try { await openCloud(r.blob); }
@@ -1619,6 +1626,10 @@ async function cloudEnable(password) {
     // มีข้อมูลบนคลาวด์แล้ว (เช่น จากมือถือ) — เครื่องใหม่ใช้ข้อมูลนั้นแทนข้อมูลในเครื่อง
     const replace = !state.cards.length || confirm('มีข้อมูลบนคลาวด์แล้ว (จากอีกเครื่อง)\n\nตกลง = ใช้ข้อมูลบนคลาวด์แทนข้อมูลในเครื่องนี้ (แนะนำสำหรับเครื่องที่เพิ่งเพิ่ม)\nยกเลิก = รวมข้อมูลทั้งสองฝั่ง');
     await cloudSync(false, replace ? 'replace' : 'merge');
+  } else if (!state.cards.length) {
+    // คลาวด์ยังว่าง และเครื่องนี้ก็ไม่มีข้อมูล → ยังไม่ส่งอะไรขึ้นไป (รอเครื่องแรกเปิดซิงก์ก่อน)
+    state.settings.cloud.err = 'บนคลาวด์ยังไม่มีข้อมูล — เปิดซิงก์ที่มือถือ (เครื่องที่มีข้อมูล) ก่อน แล้วกด "ซิงก์ตอนนี้" ที่เครื่องนี้';
+    persist(); render(); toast('⚠ ' + state.settings.cloud.err);
   } else {
     await cloudSync(false); // เครื่องแรก — ส่งข้อมูลขึ้นคลาวด์
   }
